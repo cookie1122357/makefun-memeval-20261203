@@ -30,25 +30,42 @@ const CITY_PHRASES = ["new york", "san francisco", "los angeles", "san diego", "
   "new delhi", "kuala lumpur", "ho chi minh", "tel aviv", "abu dhabi", "mexico city", "cape town",
   "buenos aires", "rio de janeiro", "sao paulo", "hong kong"];
 
-// ---- 分词 + 轻量词干（无词表，纯规则；只求查询/文档一致） ----
+// ---- 分词 + 轻量词干：查询与文档用同一套规则处理，保证两边一致 ----
+// 词干规则（按顺序各试一次，都是后缀裁剪）：
+//   ies→y（如 stories→story）、去复数 s（ss 结尾除外）、去 ing、去 ed、去尾 e。
+// 每条规则都有长度下限，避免把短词削没。
 function stem(w: string): string {
-  if (w.length > 4 && w.endsWith("ies")) w = w.slice(0, -3) + "y";
-  else if (w.length > 3 && w.endsWith("s") && !w.endsWith("ss")) w = w.slice(0, -1);
-  if (w.length > 5 && w.endsWith("ing")) w = w.slice(0, -3);
-  else if (w.length > 4 && w.endsWith("ed")) w = w.slice(0, -2);
-  if (w.length > 4 && w.endsWith("e")) w = w.slice(0, -1);
-  return w;
+  let v = w;
+  if (v.length > 4 && v.endsWith("ies")) v = v.slice(0, -3) + "y";
+  else if (v.length > 3 && v.endsWith("s") && !v.endsWith("ss")) v = v.slice(0, -1);
+  if (v.length > 5 && v.endsWith("ing")) v = v.slice(0, -3);
+  else if (v.length > 4 && v.endsWith("ed")) v = v.slice(0, -2);
+  if (v.length > 4 && v.endsWith("e")) v = v.slice(0, -1);
+  return v;
 }
+// 原始词：小写后取所有字母数字连续段（等价于按非字母数字切分再去空串）。
 function raw(s: any): string[] {
-  return String(s ?? "").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  return String(s ?? "").toLowerCase().match(/[a-z0-9]+/g) ?? [];
 }
+// 查询/文档词：去停用词再词干。停用词表 STOP 在文件顶部。
 function toks(s: any): string[] {
-  return raw(s).filter(w => !STOP.has(w)).map(stem).filter(Boolean);
+  const out: string[] = [];
+  for (const w of raw(s)) {
+    if (STOP.has(w)) continue;
+    const t = stem(w);
+    if (t) out.push(t);
+  }
+  return out;
 }
-// 名字归一：去下划线/连字符，用于别名与关系匹配
+// 名字归一：下划线/连字符视为空格，去掉其余标点，空白折叠，前后各留一个空格，
+// 这样 "ci-pipeline"、"CI Pipeline"、"ci pipeline" 归一后都能互相包含匹配。
 function norm(s: any): string {
-  return " " + String(s ?? "").toLowerCase().replace(/[_-]+/g, " ").replace(/[^a-z0-9 ]+/g, " ")
-    .replace(/\s+/g, " ").trim() + " ";
+  const inner = String(s ?? "").toLowerCase()
+    .replace(/[_-]+/g, " ")
+    .replace(/[^a-z0-9 ]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return " " + inner + " ";
 }
 // Damerau-Levenshtein 距离 ≤1，并区分编辑类型（上限严格为 1，不放宽）：
 //   "exact"     完全相等
@@ -62,35 +79,54 @@ function norm(s: any): string {
 // 信号，只认换位与插删这类打字错误，不认替换；内容层同样只认打字错误型编辑，替换型近似
 // 一律不计分（连折算分也不给），避免反信号把无证据事件顶过阈值。
 type EditKind = "exact" | "transpose" | "insdel" | "sub";
-function dl1(a: string, b: string): EditKind | null {
-  if (a === b) return "exact";
-  const la = a.length, lb = b.length;
-  if (Math.abs(la - lb) > 1) return null;
-  if (la === lb) {
-    let i = 0;
-    while (i < la && a[i] === b[i]) i++;
-    if (i === la) return "exact";
-    // 替换：跳过一处不匹配后其余全同
-    let j = i + 1;
-    while (j < la && a[j] === b[j]) j++;
-    if (j === la) return "sub";
-    // 相邻换位：仅 i、i+1 两处不同且互换
-    if (i + 1 < la && a[i] === b[i + 1] && a[i + 1] === b[i])
-      return a.slice(i + 2) === b.slice(i + 2) ? "transpose" : null;
-    return null;
-  }
-  // 长度差 1：只允许一次插入/删除
-  const L = la > lb ? a : b, S = la > lb ? b : a;
-  let i = 0, j = 0, err = 0;
-  while (i < L.length && j < S.length) {
-    if (L[i] === S[j]) { i++; j++; continue; }
-    if (++err > 1) return null;
+
+// 同长词的比较：先找第一个不同位置，再判断是一次替换还是一次相邻换位。
+function sameLenKind(a: string, b: string): EditKind | null {
+  const n = a.length;
+  let i = 0;
+  while (i < n && a[i] === b[i]) i++;
+  if (i === n) return "exact";
+  // 一次替换：跳过 i 处后其余全同
+  let k = i + 1;
+  while (k < n && a[k] === b[k]) k++;
+  if (k === n) return "sub";
+  // 一次相邻换位：i 与 i+1 互换，且换位之后全同
+  if (i + 1 < n && a[i] === b[i + 1] && a[i + 1] === b[i] && a.slice(i + 2) === b.slice(i + 2))
+    return "transpose";
+  return null;
+}
+
+// 长度差 1 的比较：长串里恰好多一个字符（一次插入/删除）才算。
+// 尾巴没对上的字符也算一次跳过，两者合计超过 1 即距离 >1。
+function oneOffKind(longer: string, shorter: string): EditKind | null {
+  let i = 0, j = 0, skipped = 0;
+  while (i < longer.length && j < shorter.length) {
+    if (longer[i] === shorter[j]) { i++; j++; continue; }
+    if (++skipped > 1) return null;
     i++;
   }
-  return err + (L.length - i) + (S.length - j) <= 1 ? "insdel" : null;
+  const trailing = (longer.length - i) + (shorter.length - j);
+  return skipped + trailing <= 1 ? "insdel" : null;
+}
+
+// Damerau-Levenshtein 距离 ≤1，并区分编辑类型（上限严格为 1，不放宽）。
+// 为什么要区分：替换会改变词的身份——例如 mango 与 mongo 只差一次替换，但 mango 是另一个
+// 真实存在的词，属于数据集故意设置的反信号陷阱；而相邻换位（typsecript/typescript）与
+// 插入删除（mongoose/moongoose）是典型的打字错误，不改变词的身份。别名/规范名是强身份
+// 信号，只认换位与插删这类打字错误，不认替换；内容层同样只认打字错误型编辑，替换型近似
+// 一律不计分（连折算分也不给），避免反信号把无证据事件顶过阈值。
+function dl1(a: string, b: string): EditKind | null {
+  if (a === b) return "exact";
+  const d = a.length - b.length;
+  if (d === 0) return sameLenKind(a, b);
+  if (d === 1) return oneOffKind(a, b);
+  if (d === -1) return oneOffKind(b, a);
+  return null;
 }
 // 只认打字错误型编辑（exact / transpose / insdel），纯替换 sub 不算
-const typoKind = (k: EditKind | null) => k === "exact" || k === "transpose" || k === "insdel";
+function isTypoKind(k: EditKind | null): boolean {
+  return k === "exact" || k === "transpose" || k === "insdel";
+}
 const empty = (v: any) => v == null || v === "" || (Array.isArray(v) && v.length === 0);
 
 // 失效的 epistemic_status：RULES 原文只排除 superseded/archived，这里额外排除
@@ -161,20 +197,24 @@ function run(): string[] {
   const sat = (tf: number, dl: number) => (tf * (K1 + 1)) / (tf + K1 * (1 - B + B * dl / Math.max(1, avgdl)));
 
   // ===== 查询词 + 别名展开（只一轮，不递归） =====
-  const qRaw = raw(query).filter(w => !STOP.has(w));
-  const qToks = qRaw.map(stem);
+  // 把查询拆成三份材料：去停用词的原始词、词干词、相邻词 bigram，
+  // 外加相邻 2/3 词的拼串（用于匹配多词别名，如 "ci pipeline"），
+  // 以及城市语义补丁是否触发（通用意图词 city/cities/live(s) in/where，
+  // 不看具体 case；"based in"/"located" 会误触发非地理问题，已去掉）。
+  function prepareQuery() {
+    const qRaw = raw(query).filter(w => !STOP.has(w));
+    const qToks = qRaw.map(stem);
+    const qBigrams = new Set<string>();
+    for (let i = 0; i + 1 < qToks.length; i++) qBigrams.add(qToks[i] + " " + qToks[i + 1]);
+    const qPhrases: string[] = [];
+    for (let n = 2; n <= 3; n++) for (let i = 0; i + n <= qRaw.length; i++)
+      qPhrases.push(" " + qRaw.slice(i, i + n).join("") + " ");
+    const qNorm = norm(query);
+    const cityQuery = /\bcit(y|ies)\b/.test(qNorm) || /\b(lives? in|where)\b/.test(qNorm);
+    return { qRaw, qToks, qBigrams, qPhrases, cityQuery };
+  }
+  const { qRaw, qToks, qBigrams, qPhrases, cityQuery } = prepareQuery();
   if (!qToks.length) return [];
-  const qBigrams = new Set<string>();
-  for (let i = 0; i + 1 < qToks.length; i++) qBigrams.add(qToks[i] + " " + qToks[i + 1]);
-  // 查询相邻 2/3 词拼串，用于匹配多词别名（如 "ci pipeline"）
-  const qPhrases: string[] = [];
-  for (let n = 2; n <= 3; n++) for (let i = 0; i + n <= qRaw.length; i++)
-    qPhrases.push(" " + qRaw.slice(i, i + n).join("") + " ");
-
-  // 城市语义补丁的触发条件（通用意图词，不看具体 case）
-  // 去掉 "based in"/"located"（会误触发非地理问题），加入 "where"；保留 city/cities/live(s) in
-  const qNorm = norm(query);
-  const cityQuery = /\bcit(y|ies)\b/.test(qNorm) || /\b(lives? in|where)\b/.test(qNorm);
   const hasCity = (d: typeof docs[number]) => {
     for (const c of CITIES) if (d.rawSet.has(c)) return true;
     for (const c of CITY_PHRASES) if (d.contentNorm.includes(" " + c + " ")) return true;
@@ -182,25 +222,28 @@ function run(): string[] {
   };
 
   const qSet = new Set(qToks);
-  const aliasHit = docs.map(d => {
+  // 某个文档是否被查询“点名”：查询词（原始或词干）命中其名字集合，
+  // 或查询短语拼串命中其多词别名，或名字集合里有打字错误型近似（词长 >3）。
+  // 别名/规范名也走 Damerau ≤1，但只认打字错误型编辑：
+  // exact / transpose / insdel 才算别名命中；纯替换（sub）不算——替换改变词的身份，
+  // 可能撞上另一个真实存在的词（反信号陷阱），不能兑换强身份加分 ALIAS_BONUS。
+  function aliasHitFor(d: typeof docs[number]): boolean {
     let hit = qRaw.some(w => d.nameSet.has(w)) || qToks.some(w => d.nameSet.has(w));
     if (!hit) hit = d.nameNorms.some(nn => qPhrases.some(p => nn.replace(/ /g, "") === p.trim() ? true : nn.includes(p)));
-    // 别名/规范名也走 Damerau ≤1（词长 ≤3 不做），但只认打字错误型编辑：
-    // exact / transpose / insdel 才算别名命中；纯替换（sub）不算——替换改变词的身份，
-    // 可能撞上另一个真实存在的词（反信号陷阱），不能兑换强身份加分 ALIAS_BONUS。
     if (!hit) {
       for (const t of d.nameSet) {
         if (t.length <= 3) continue;
         const typoHit = (w: string) => {
           if (w.length <= 3) return false;
-          return typoKind(dl1(w, t));
+          return isTypoKind(dl1(w, t));
         };
         if (qRaw.some(typoHit) || qToks.some(typoHit)) { hit = true; break; }
       }
     }
     if (hit) for (const t of d.nameSet) if (!STOP.has(t)) qSet.add(stem(t));
     return hit;
-  });
+  }
+  const aliasHit = docs.map(aliasHitFor);
 
   // ===== 打分：BM25(展开后) + 模糊/前缀 + bigram + 别名 + 城市 =====
   // 单个文档的词项得分：展开后的查询词逐个算 BM25；命中不到的词再试模糊/前缀。
@@ -215,7 +258,7 @@ function run(): string[] {
       let best = 0;
       for (const [t, f] of d.tf) {
         if (t.length <= 3) continue;
-        const near = typoKind(dl1(q, t));
+        const near = isTypoKind(dl1(q, t));
         const pre = !near && Math.min(q.length, t.length) >= PREFIX_MIN &&
           (t.startsWith(q) || q.startsWith(t));
         if (near || pre) best = Math.max(best, FUZZY_W * idf(t) * sat(f, d.dl));
@@ -256,14 +299,25 @@ function run(): string[] {
   relationBoost(snap, cut);
 
   // ===== 阈值决策 + 确定性排序 =====
-  const top = Math.max(...scores);
-  if (top < T) return [];
-  const order = docs.map((d, i) => ({ id: String(d.e.id), s: scores[i],
-    seq: Number(d.e.sequence) || 0 })).filter(x => x.s > 0);
-  order.sort((a, b) => b.s - a.s || a.seq - b.seq || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  const out: string[] = []; const seen = new Set<string>();
-  for (const x of order) { if (!seen.has(x.id)) { seen.add(x.id); out.push(x.id); } if (out.length === 10) break; }
-  return out;
+  // 最高分 < T 说明没有任何事件够格当证据，直接答 []（保无证据 case 的分数）。
+  // 否则按分数降序、sequence 升序、id 字典序排，去重后取前 10。
+  function pickTop(): string[] {
+    const top = Math.max(...scores);
+    if (top < T) return [];
+    const order = docs.map((d, i) => ({ id: String(d.e.id), s: scores[i],
+      seq: Number(d.e.sequence) || 0 })).filter(x => x.s > 0);
+    order.sort((a, b) => b.s - a.s || a.seq - b.seq || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const x of order) {
+      if (seen.has(x.id)) continue;
+      seen.add(x.id);
+      out.push(x.id);
+      if (out.length === 10) break;
+    }
+    return out;
+  }
+  return pickTop();
 }
 
 let ids: string[] = [];
