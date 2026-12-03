@@ -1,5 +1,9 @@
-// main.ts — memeval 记忆检索。Node 22 直接运行，零依赖。
-// 用法: node main.ts <input> <gold(忽略)> <output>
+// main.ts — memeval 记忆检索：给定一串已发生事件与一条查询，
+// 返回最可能是证据的事件 id（最多 10 个），无证据时返回 []。
+// Node 22 直接运行（node main.ts <input> <gold> <output>），零依赖、确定性、无网络。
+// 流水线：eligibility 过滤（金规则）→ 文档构造（content + canonical×3 + aliases×2）
+// → 查询别名展开 → BM25 + 模糊/前缀 + bigram + 别名 + 城市打分
+// → 关系双向扩展 → 阈值决策（最高分 < 4.0 则答 []）→ 确定性排序取前 10。
 import { readFileSync, writeFileSync } from "node:fs";
 
 // ===== 可调参数 =====
@@ -89,6 +93,52 @@ function dl1(a: string, b: string): EditKind | null {
 const typoKind = (k: EditKind | null) => k === "exact" || k === "transpose" || k === "insdel";
 const empty = (v: any) => v == null || v === "" || (Array.isArray(v) && v.length === 0);
 
+// 失效的 epistemic_status：RULES 原文只排除 superseded/archived，这里额外排除
+// deleted/retracted/expired/inactive（语义上同为失效/撤回）。不做白名单，
+// 其余状态（含 inferred/exploratory 等）一律保留，避免误杀合法证据。
+const BAD_STATUS = new Set(["superseded", "archived", "deleted", "retracted", "expired", "inactive"]);
+
+// 金规则 eligibility：只有同时满足以下全部条件，事件才可能是 gold。
+// 逐条对照 RULES 的 "Which events are evidence" 一节写成，顺序即检查顺序：
+// 归属 → 状态 → superseded/resolved → 类型/置顶 → scope。
+function isEligible(e: any, user: string, rScope: string[]): boolean {
+  if (!e || e.id == null || e.owner !== user) return false;
+  const a = e.attributes ?? {};
+  if (BAD_STATUS.has(String(a.epistemic_status))) return false;
+  if (!empty(a.superseded_by) || !empty(a.resolved_at)) return false;
+  if (a.type === "open_question" || a.pinned === true) return false;
+  const sc: string[] = Array.isArray(a.scope) ? a.scope : [];
+  if (sc.includes("user:universal")) return false;
+  if (sc.length && rScope.length && !sc.some(s => rScope.includes(s))) return false;
+  return true;
+}
+
+// 把一个 eligible 事件建成可评分的文档：content 分词 + canonical×3 + aliases×2
+// 拼成词袋，另备名字命中集合（原始 + 词干形式 + 整串归一，支持多词别名短语）
+// 与 bigram 集合，供 BM25、别名、模糊、关系各层共用。
+function buildDoc(e: any) {
+  const a = e.attributes ?? {};
+  // content 非字符串时先序列化再分词（防御性兜底）
+  const content = typeof e.content === "string" ? e.content : JSON.stringify(e.content ?? "");
+  const ct = toks(content);
+  const names: string[] = [];
+  if (a.canonical_name) names.push(String(a.canonical_name));
+  const aliases: string[] = Array.isArray(a.aliases) ? a.aliases.map(String) : [];
+  const nt = toks(names.join(" ")), at = toks(aliases.join(" "));
+  const all = ct.concat(nt, nt, nt, at, at);
+  const tf = new Map<string, number>();
+  for (const t of all) tf.set(t, (tf.get(t) ?? 0) + 1);
+  // 名字命中集合：原始 + 词干形式，另加整串归一（支持多词别名短语）
+  const nameSet = new Set<string>([...raw(names.join(" ") + " " + aliases.join(" ")), ...nt, ...at]);
+  const nameNorms = [...names, ...aliases].map(norm).filter(s => s.trim().length > 0);
+  const bg = new Set<string>();
+  for (let i = 0; i + 1 < ct.length; i++) bg.add(ct[i] + " " + ct[i + 1]);
+  return { e, tf, dl: all.length, ct, bg, nameSet, nameNorms,
+    rawSet: new Set<string>(raw(content)),
+    canonical: a.canonical_name ? norm(a.canonical_name) : "",
+    contentNorm: norm(content), isRel: a.type === "relation" };
+}
+
 function run(): string[] {
   const inp = JSON.parse(readFileSync(process.argv[2], "utf8").replace(/^\uFEFF/, ""));
   const events: any[] = Array.isArray(inp.events) ? inp.events : [];
@@ -98,46 +148,11 @@ function run(): string[] {
   const rScope: string[] = Array.isArray(req.scope) ? req.scope : [];
 
   // ===== 金规则 eligibility 过滤 =====
-  const el = events.filter(e => {
-    if (!e || e.id == null || e.owner !== req.user) return false;
-    const a = e.attributes ?? {};
-    // 对 RULES 的保守扩展：RULES 原文只排除 superseded/archived，这里额外排除
-    // deleted/retracted/expired/inactive（语义上同为失效/撤回）。不做白名单，
-    // 其余状态（含 inferred/exploratory 等）一律保留，避免误杀合法证据。
-    const BAD_STATUS = new Set(["superseded", "archived", "deleted", "retracted", "expired", "inactive"]);
-    if (BAD_STATUS.has(String(a.epistemic_status))) return false;
-    if (!empty(a.superseded_by) || !empty(a.resolved_at)) return false;
-    if (a.type === "open_question" || a.pinned === true) return false;
-    const sc: string[] = Array.isArray(a.scope) ? a.scope : [];
-    if (sc.includes("user:universal")) return false;
-    if (sc.length && rScope.length && !sc.some(s => rScope.includes(s))) return false;
-    return true;
-  });
+  const el = events.filter(e => isEligible(e, req.user, rScope));
   if (!el.length) return [];
 
   // ===== 文档构造：content + canonical×3 + aliases×2 =====
-  const docs = el.map(e => {
-    const a = e.attributes ?? {};
-    // content 非字符串时先序列化再分词（防御性兜底）
-    const content = typeof e.content === "string" ? e.content : JSON.stringify(e.content ?? "");
-    const ct = toks(content);
-    const names: string[] = [];
-    if (a.canonical_name) names.push(String(a.canonical_name));
-    const aliases: string[] = Array.isArray(a.aliases) ? a.aliases.map(String) : [];
-    const nt = toks(names.join(" ")), at = toks(aliases.join(" "));
-    const all = ct.concat(nt, nt, nt, at, at);
-    const tf = new Map<string, number>();
-    for (const t of all) tf.set(t, (tf.get(t) ?? 0) + 1);
-    // 名字命中集合：原始 + 词干形式，另加整串归一（支持多词别名短语）
-    const nameSet = new Set<string>([...raw(names.join(" ") + " " + aliases.join(" ")), ...nt, ...at]);
-    const nameNorms = [...names, ...aliases].map(norm).filter(s => s.trim().length > 0);
-    const bg = new Set<string>();
-    for (let i = 0; i + 1 < ct.length; i++) bg.add(ct[i] + " " + ct[i + 1]);
-    return { e, tf, dl: all.length, ct, bg, nameSet, nameNorms,
-      rawSet: new Set<string>(raw(content)),
-      canonical: a.canonical_name ? norm(a.canonical_name) : "",
-      contentNorm: norm(content), isRel: a.type === "relation" };
-  });
+  const docs = el.map(buildDoc);
   const N = docs.length, avgdl = docs.reduce((s, d) => s + d.dl, 0) / N;
   const df = new Map<string, number>();
   for (const d of docs) for (const t of d.tf.keys()) df.set(t, (df.get(t) ?? 0) + 1);
@@ -188,16 +203,18 @@ function run(): string[] {
   });
 
   // ===== 打分：BM25(展开后) + 模糊/前缀 + bigram + 别名 + 城市 =====
-  const scores = docs.map((d, i) => {
+  // 单个文档的词项得分：展开后的查询词逐个算 BM25；命中不到的词再试模糊/前缀。
+  // 内容层模糊同样排除纯替换：sub 不计分（不给折算分），只认换位/插删。
+  // 短词（≤3）不做模糊，避免噪声。
+  function scoreTerms(d: typeof docs[number]): number {
     let s = 0;
     for (const q of qSet) {
       const tf = d.tf.get(q);
       if (tf) { s += idf(q) * sat(tf, d.dl); continue; }
-      if (q.length <= 3) continue;                    // 短词不做模糊，避免噪声
+      if (q.length <= 3) continue;
       let best = 0;
       for (const [t, f] of d.tf) {
         if (t.length <= 3) continue;
-        // 内容层模糊同样排除纯替换：sub 不计分（不给折算分），只认换位/插删
         const near = typoKind(dl1(q, t));
         const pre = !near && Math.min(q.length, t.length) >= PREFIX_MIN &&
           (t.startsWith(q) || q.startsWith(t));
@@ -205,6 +222,10 @@ function run(): string[] {
       }
       s += best;
     }
+    return s;
+  }
+  const scores = docs.map((d, i) => {
+    let s = scoreTerms(d);
     let bg = 0; for (const b of qBigrams) if (d.bg.has(b)) bg++;
     s += Math.min(bg, 3) * BIGRAM_BONUS;
     if (aliasHit[i]) s += ALIAS_BONUS;
@@ -213,20 +234,26 @@ function run(): string[] {
   });
 
   // ===== 关系扩展（用扩展前的分数快照，双向，各 +3） =====
+  // 关系事件本身不直接加分：它把分传给它提到的实体。两个方向各跑一遍——
+  // 关系事件提到某实体，则该实体 +3；某实体被关系事件提到，则该关系事件 +3。
+  // 只传给分数已过 cut 的事件，避免弱关系把无关实体顶过阈值。
+  function relationBoost(snap: number[], cut: number): void {
+    const mentions = (hay: string, needle: string) => needle.trim().length > 2 && hay.includes(needle);
+    for (let i = 0; i < docs.length; i++) {
+      if (!docs[i].isRel || snap[i] < cut) continue;
+      for (let j = 0; j < docs.length; j++)
+        if (j !== i && docs[j].canonical && mentions(docs[i].contentNorm, docs[j].canonical)) scores[j] += REL_BONUS;
+    }
+    for (let j = 0; j < docs.length; j++) {
+      if (docs[j].isRel || !docs[j].canonical || snap[j] < cut) continue;
+      for (let i = 0; i < docs.length; i++)
+        if (docs[i].isRel && mentions(docs[i].contentNorm, docs[j].canonical)) scores[i] += REL_BONUS;
+    }
+  }
   const top0 = Math.max(...scores);
   const cut = Math.max(T, top0 * 0.5);
   const snap = scores.slice();
-  const mentions = (hay: string, needle: string) => needle.trim().length > 2 && hay.includes(needle);
-  for (let i = 0; i < docs.length; i++) {
-    if (!docs[i].isRel || snap[i] < cut) continue;
-    for (let j = 0; j < docs.length; j++)
-      if (j !== i && docs[j].canonical && mentions(docs[i].contentNorm, docs[j].canonical)) scores[j] += REL_BONUS;
-  }
-  for (let j = 0; j < docs.length; j++) {
-    if (docs[j].isRel || !docs[j].canonical || snap[j] < cut) continue;
-    for (let i = 0; i < docs.length; i++)
-      if (docs[i].isRel && mentions(docs[i].contentNorm, docs[j].canonical)) scores[i] += REL_BONUS;
-  }
+  relationBoost(snap, cut);
 
   // ===== 阈值决策 + 确定性排序 =====
   const top = Math.max(...scores);
